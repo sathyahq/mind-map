@@ -17,23 +17,23 @@ function makeCanvas(width, height, scale, background) {
 
 const scaleFor = (width, height) => Math.min(2, MAX_SIDE / Math.max(width, height));
 
-// The whole map, with every branch open.
-function pictureCanvas(tree) {
+// The whole tree, with every branch open.
+function pictureCanvas(tree, both) {
   const copy = JSON.parse(JSON.stringify(tree, Core.dropLayout));
   Core.walk(copy, n => delete n.collapsed);
-  const nodes = layoutTree(copy); // from app.js
+  const nodes = layoutTree(copy, both); // from app.js
   const pad = 40;
+  const minX = Math.min(...nodes.map(n => n.node._x));
   const minY = Math.min(...nodes.map(n => n.node._y));
-  const width = Math.max(...nodes.map(n => n.node._x + n.node._w)) + pad * 2;
+  const width = Math.max(...nodes.map(n => n.node._x + n.node._w)) - minX + pad * 2;
   const height = Math.max(...nodes.map(n => n.node._y + n.node._h)) - minY + pad * 2;
   const { canvas, ctx } = makeCanvas(width, height, scaleFor(width, height), '#111111');
-  ctx.translate(pad, pad - minY);
+  ctx.translate(pad - minX, pad - minY);
 
   ctx.lineWidth = 2;
   for (const { node, parent, color } of nodes) {
     if (!parent) continue;
-    const x1 = parent._x + parent._w, y1 = parent._y + parent._h / 2;
-    const x2 = node._x, y2 = node._y + node._h / 2;
+    const [x1, y1, x2, y2] = linkPoints(parent, node);
     const mx = (x1 + x2) / 2;
     ctx.strokeStyle = color || '#333333';
     ctx.beginPath();
@@ -56,9 +56,22 @@ function pictureCanvas(tree) {
     ctx.lineWidth = 1.5;
     ctx.strokeStyle = color || (parent ? '#333333' : '#555555');
     ctx.stroke();
-    ctx.fillStyle = parent ? '#cccccc' : '#eeeeee';
+
+    const p = parts(node, !parent);
+    const midY = node._y + node._h / 2;
+    ctx.fillStyle = node.task === 'done' ? '#777777' : parent ? '#cccccc' : '#eeeeee';
     ctx.font = (parent ? '13px ' : '600 15px ') + FONT;
-    ctx.fillText(node.text, node._x + node._w / 2, node._y + node._h / 2);
+    ctx.fillText(node.text, p.text, midY);
+    if (node.task) {
+      ctx.strokeStyle = '#999999';
+      ctx.strokeRect(p.check - 6, midY - 6, 12, 12);
+      if (node.task === 'done') ctx.fillText('✓', p.check, midY);
+    }
+    ctx.fillStyle = '#888888';
+    ctx.font = '11px ' + FONT;
+    if (p.progress) ctx.fillText(node._progress, p.progress + (node._pw - 8) / 2, midY);
+    if (p.note) ctx.fillText('≡', p.note, midY);
+    if (p.link) ctx.fillText('↗', p.link, midY);
   }
   return canvas;
 }
@@ -85,27 +98,36 @@ function wrap(ctx, text, width) {
 function outlineRows(tree, width, margin) {
   const ctx = document.createElement('canvas').getContext('2d');
   const rows = [];
-  for (const { depth, text } of Core.outline(tree)) {
+  for (const { depth, text, node } of Core.outline(tree)) {
     const title = depth === 0;
     const font = (title ? '600 18px ' : '13px ') + FONT;
     const x = margin + Math.min(Math.max(depth - 1, 0), 10) * 22;
     const textX = title ? x : x + 14;
-    ctx.font = font;
-    wrap(ctx, text, width - margin - textX).forEach((line, i) => {
-      rows.push({ line, font, x, textX, height: title ? 34 : 21, bullet: !title && i === 0 });
-    });
+    const add = (value, style) => {
+      ctx.font = style.font;
+      wrap(ctx, value, width - margin - textX).forEach((line, i) => {
+        rows.push({ line, x, textX, ...style, bullet: i === 0 ? style.bullet : '' });
+      });
+    };
+    const mark = node.task ? (node.task === 'done' ? '☑' : '☐') : '•';
+    add(text, { font, height: title ? 34 : 21, color: '#111111', bullet: title ? '' : mark });
+    const small = { font: '12px ' + FONT, height: 18, color: '#555555', bullet: '' };
+    for (const part of (node.note || '').split('\n')) {
+      if (part.trim()) add(part, small);
+    }
+    if (node.link) add(node.link, small);
   }
   return rows;
 }
 
 function outlineCanvas(rows, width, height, margin, scale) {
   const { canvas, ctx } = makeCanvas(width, height, scale, '#ffffff');
-  ctx.fillStyle = '#111111';
   ctx.textBaseline = 'middle';
   let y = margin;
   for (const row of rows) {
     ctx.font = row.font;
-    if (row.bullet) ctx.fillText('•', row.x, y + row.height / 2);
+    ctx.fillStyle = row.color;
+    if (row.bullet) ctx.fillText(row.bullet, row.x, y + row.height / 2);
     ctx.fillText(row.line, row.textX, y + row.height / 2);
     y += row.height;
   }
@@ -159,21 +181,21 @@ function pdfPage(canvas, width, height) {
 }
 
 // what: 'picture' | 'outline' | 'both'; format: 'png' | 'pdf'
-function exportFile(tree, what, format) {
+function exportFile(tree, what, format, both = false) {
   if (format === 'png') {
     const lines = outlineRows(tree, OUTLINE_WIDTH, MARGIN).reduce((sum, r) => sum + r.height, 0);
     if (what !== 'picture' && lines > MAX_SIDE) {
       return Promise.reject(new Error('The outline is too long for PNG. Choose PDF.'));
     }
-    const canvas = what === 'picture' ? pictureCanvas(tree)
+    const canvas = what === 'picture' ? pictureCanvas(tree, both)
       : what === 'outline' ? wholeOutlineCanvas(tree)
-      : stacked(pictureCanvas(tree), wholeOutlineCanvas(tree));
+      : stacked(pictureCanvas(tree, both), wholeOutlineCanvas(tree));
     return new Promise((resolve, reject) => canvas.toBlob(
       blob => blob ? resolve(blob) : reject(new Error('The map is too large for PNG')), 'image/png'));
   }
   const pages = [];
   if (what !== 'outline') {
-    const picture = pictureCanvas(tree);
+    const picture = pictureCanvas(tree, both);
     // One page shaped like the map, so nothing is shrunk onto A4. PDF pages stop at 14400 pt.
     const fit = Math.min(0.5, 14400 / Math.max(picture.width, picture.height));
     pages.push(pdfPage(picture, picture.width * fit, picture.height * fit));

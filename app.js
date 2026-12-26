@@ -24,6 +24,7 @@ let store;                  // { version, maps: [{ id, nextId, tree }], currentI
 let map;                    // the open map
 let sel = null;             // selected node id
 let editing = null;         // id of the node being edited
+let focusId = null;         // id of the focused branch, or null for the whole map
 const history = new Map();  // map id -> { undo: [], redo: [] }; the last undo entry is the current state
 let vx = 0, vy = 0, vz = 1; // pan and zoom
 
@@ -68,7 +69,9 @@ function restore(state) {
   map.nextId = data.nextId;
   const path = sel !== null && Core.pathTo(map.tree, sel);
   // A selection inside a closed branch moves up to the node that hides it.
-  sel = path ? (path.slice(0, -1).find(n => n.collapsed) || path[path.length - 1]).id : map.tree.id;
+  // The node on screen as the centre always shows its children, so only look below it.
+  const from = path ? Math.max(path.indexOf(viewRoot()), 0) + 1 : 0;
+  sel = path ? (path.slice(from, -1).find(n => n.collapsed) || path[path.length - 1]).id : map.tree.id;
   save();
   renderMapList();
   render();
@@ -93,34 +96,92 @@ function doRedo() {
 // ================= Layout =================
 const measureCtx = document.createElement('canvas').getContext('2d');
 
+const CHECK_W = 20;
+const ICON_W = 18;
+
 function measure(node, isRoot) {
   measureCtx.font = (isRoot ? '600 15px ' : '13px ') + FONT;
-  node._w = measureCtx.measureText(node.text).width + NODE_PAD_X * 2 + (isRoot ? ROOT_EXTRA * 2 : 0);
+  node._tw = measureCtx.measureText(node.text).width;
+  const [done, total] = Core.progress(node);
+  node._progress = total ? `${done}/${total}` : '';
+  measureCtx.font = '11px ' + FONT;
+  node._pw = node._progress ? measureCtx.measureText(node._progress).width + 8 : 0;
+  node._w = node._tw + node._pw + NODE_PAD_X * 2 + (isRoot ? ROOT_EXTRA * 2 : 0)
+    + (node.task ? CHECK_W : 0) + (node.note ? ICON_W : 0) + (node.link ? ICON_W : 0);
   node._h = NODE_H + (isRoot ? ROOT_EXTRA : 0);
-  const kids = node.collapsed ? [] : node.children;
+  const kids = node.collapsed && !isRoot ? [] : node.children;
   kids.forEach(c => measure(c, false));
-  node._kids = kids.reduce((sum, c, i) => sum + c._th + (i ? V_GAP : 0), 0);
+  node._kids = stackHeight(kids);
   node._th = Math.max(node._h, node._kids);
 }
 
+const stackHeight = nodes => nodes.reduce((sum, c, i) => sum + c._th + (i ? V_GAP : 0), 0);
+
+// How many of the main branches go to the right, so that both sides have a similar height.
+function splitPoint(kids) {
+  let best = kids.length, score = Infinity;
+  for (let k = 1; k <= kids.length; k++) {
+    const taller = Math.max(stackHeight(kids.slice(0, k)), stackHeight(kids.slice(k)));
+    if (taller < score) { score = taller; best = k; }
+  }
+  return best;
+}
+
 // Positions the visible nodes. Returns [{ node, parent, color }] in drawing order.
-function layoutTree(tree) {
-  measure(tree, true);
+// _side is 1 for nodes right of the top node and -1 for nodes left of it.
+function layoutTree(top, both = false, topColor = undefined) {
+  measure(top, true);
   const list = [];
-  (function place(node, parent, x, y, inherited) {
+  const place = (node, parent, x, centreY, inherited, side) => {
     const color = node.color || inherited;
+    node._side = side;
     node._x = x;
-    node._y = y + (node._th - node._h) / 2;
+    node._y = centreY - node._h / 2;
     list.push({ node, parent, color });
-    if (node.collapsed) return;
-    let childY = y + (node._th - node._kids) / 2;
-    for (const c of node.children) {
-      place(c, node, x + node._w + H_GAP, childY, color);
-      childY += c._th + V_GAP;
+    if (node !== top && node.collapsed) return;
+    if (node === top) {
+      const split = both ? splitPoint(node.children) : node.children.length;
+      column(node, node.children.slice(0, split), color, 1, centreY);
+      column(node, node.children.slice(split), color, -1, centreY);
+    } else {
+      column(node, node.children, color, side, centreY);
     }
-  })(tree, null, 0, 0, undefined);
+  };
+  const column = (parent, kids, color, side, centreY) => {
+    let y = centreY - stackHeight(kids) / 2;
+    for (const c of kids) {
+      const x = side === 1 ? parent._x + parent._w + H_GAP : parent._x - H_GAP - c._w;
+      place(c, parent, x, y + c._th / 2, color, side);
+      y += c._th + V_GAP;
+    }
+  };
+  place(top, null, 0, 0, topColor, 1);
   return list;
 }
+
+// Start and end of the line from a node to its sub-topic.
+function linkPoints(parent, node) {
+  const right = node._side === 1;
+  return [right ? parent._x + parent._w : parent._x, parent._y + parent._h / 2,
+    right ? node._x : node._x + node._w, node._y + node._h / 2];
+}
+
+// Where each part inside a node sits.
+function parts(node, isTop) {
+  const extra = isTop ? ROOT_EXTRA : 0;
+  let x = node._x + NODE_PAD_X + extra;
+  const p = {};
+  if (node.task) { p.check = x + 7; x += CHECK_W; }
+  p.text = x + node._tw / 2;
+  x += node._tw;
+  if (node._progress) { p.progress = x + 8; x += node._pw; }
+  if (node.note) { p.note = x + 12; x += ICON_W; }
+  if (node.link) p.link = x + 12;
+  return p;
+}
+
+// The node shown as the centre: the focused branch, or the whole map.
+const viewRoot = () => (focusId !== null && Core.find(map.tree, focusId)) || map.tree;
 
 // ================= Drawing =================
 function svg(tag, attrs, parent) {
@@ -139,37 +200,72 @@ function roundButton(group, cls, x, y, label, action, id) {
 function render() {
   linksG.innerHTML = '';
   nodesG.innerHTML = '';
-  for (const { node, parent, color } of layoutTree(map.tree)) {
+  if (focusId !== null && !Core.find(map.tree, focusId)) focusId = null;
+  const top = viewRoot();
+  if (sel !== null && !Core.find(top, sel)) sel = top.id;
+  renderCrumbs();
+  const topColor = Core.pathTo(map.tree, top.id).reduce((color, n) => n.color || color, undefined);
+
+  for (const { node, parent, color } of layoutTree(top, map.layout === 'both', topColor)) {
     const midY = node._y + node._h / 2;
-    const right = node._x + node._w;
+    const side = node._side;
+    const edge = side === 1 ? node._x + node._w : node._x;
 
     if (parent) {
-      const x1 = parent._x + parent._w, y1 = parent._y + parent._h / 2;
-      const mx = (x1 + node._x) / 2;
-      const link = svg('path', { class: 'link', d: `M${x1},${y1} C${mx},${y1} ${mx},${midY} ${node._x},${midY}` }, linksG);
+      const [x1, y1, x2, y2] = linkPoints(parent, node);
+      const mx = (x1 + x2) / 2;
+      const link = svg('path', { class: 'link', d: `M${x1},${y1} C${mx},${y1} ${mx},${y2} ${x2},${y2}` }, linksG);
       if (color) link.style.stroke = color;
     }
 
     const g = svg('g', {
-      class: 'node' + (parent ? '' : ' root') + (node.id === sel ? ' selected' : ''),
+      class: 'node' + (parent ? '' : ' root') + (node.id === sel ? ' selected' : '') + (node.task === 'done' ? ' done' : ''),
       'data-id': node.id,
     }, nodesG);
     // Invisible area that keeps the buttons on screen while the pointer moves to them.
-    svg('rect', { class: 'hit', x: node._x, y: node._y, width: node._w + 44, height: node._h }, g);
+    svg('rect', { class: 'hit', x: side === 1 ? node._x : node._x - 44, y: node._y, width: node._w + 44, height: node._h }, g);
     const box = svg('rect', { class: 'box', x: node._x, y: node._y, width: node._w, height: node._h, rx: 8 }, g);
     if (color) {
       box.style.stroke = color;
       box.style.fill = `color-mix(in srgb, ${color} 18%, #1a1a1a)`;
     }
-    svg('text', { x: node._x + node._w / 2, y: midY }, g).textContent = node.text;
 
-    const hasKids = node.children.length > 0;
+    const p = parts(node, !parent);
+    svg('text', { class: 'label', x: p.text, y: midY }, g).textContent = node.text;
+    if (node.task) {
+      const check = svg('g', { class: 'check', 'data-action': 'check', 'data-id': node.id }, g);
+      svg('rect', { x: p.check - 6, y: midY - 6, width: 12, height: 12, rx: 3 }, check);
+      if (node.task === 'done') svg('path', { d: `M${p.check - 3},${midY} l2.5,2.5 l4,-5` }, check);
+    }
+    if (p.progress) svg('text', { class: 'progress', x: p.progress + (node._pw - 8) / 2, y: midY }, g).textContent = node._progress;
+    for (const [kind, sign] of [['note', '≡'], ['link', '↗']]) {
+      if (!p[kind]) continue;
+      const icon = svg('g', { class: 'icon', 'data-action': kind, 'data-id': node.id }, g);
+      svg('circle', { cx: p[kind], cy: midY, r: 8 }, icon);
+      svg('text', { x: p[kind], y: midY }, icon).textContent = sign;
+      svg('title', {}, icon).textContent = kind === 'note' ? node.note.slice(0, 500) : node.link;
+    }
+
+    const hasKids = node.children.length > 0 && parent !== null;
     if (hasKids) {
-      roundButton(g, 'toggle' + (node.collapsed ? ' closed' : ''), right + 11, midY,
+      roundButton(g, 'toggle' + (node.collapsed ? ' closed' : ''), edge + side * 11, midY,
         node.collapsed ? countBelow(node) : '−', 'toggle', node.id);
     }
-    roundButton(g, 'add-btn', right + (hasKids ? 32 : 12), midY, '+', 'add', node.id);
+    roundButton(g, 'add-btn', edge + side * (hasKids ? 32 : 12), midY, '+', 'add', node.id);
   }
+}
+
+function renderCrumbs() {
+  const bar = $('crumbs');
+  bar.hidden = focusId === null;
+  if (focusId === null) return bar.replaceChildren();
+  const path = Core.pathTo(map.tree, focusId);
+  bar.replaceChildren(...path.flatMap((node, i) => {
+    const b = document.createElement('button');
+    b.textContent = node.text;
+    b.onclick = () => focusOn(i === 0 ? null : node.id);
+    return i ? [' › ', b] : [b];
+  }));
 }
 
 function countBelow(node) {
@@ -215,7 +311,7 @@ function fitView() {
 // Pan only when the node is off screen.
 function reveal(id) {
   const node = Core.find(map.tree, id);
-  if (!node || node._x === undefined) return;
+  if (!node || !Core.find(viewRoot(), id) || node._x === undefined) return;
   const w = world.clientWidth, h = world.clientHeight;
   const left = node._x * vz + vx, top = node._y * vz + vy;
   if (left >= 0 && top >= 0 && left + node._w * vz <= w && top + node._h * vz <= h) return;
@@ -246,11 +342,12 @@ function startEdit(id, firstText) {
     top: r.top + node._y * vz + vy + 'px',
     width: width + 'px',
     height: node._h * vz + 'px',
-    fontSize: (node === map.tree ? 15 : 13) * vz + 'px',
+    fontSize: (node === viewRoot() ? 15 : 13) * vz + 'px',
   });
   editor.value = firstText ?? node.text;
   editor.focus();
   if (firstText === undefined) editor.select();
+  else editor.setSelectionRange(editor.value.length, editor.value.length);
 }
 
 function finishEdit(keep) {
@@ -289,64 +386,234 @@ function addChild() {
   startEdit(child.id);
 }
 
-function addSibling() {
+// The centre node on screen cannot be moved, removed or given siblings.
+function movable(message = 'Not possible for the centre node') {
   const node = selected();
-  const parent = node && Core.parentOf(map.tree, sel);
-  if (!parent) return toast('Select a sub-topic first');
+  if (!node) { toast('Select a node first'); return null; }
+  if (node === viewRoot()) { toast(message); return null; }
+  return node;
+}
+
+function addSibling(before = false) {
+  const node = movable('Select a sub-topic first');
+  if (!node) return;
+  const parent = Core.parentOf(map.tree, sel);
   const sibling = Core.newNode(map, 'New idea');
-  parent.children.splice(parent.children.indexOf(node) + 1, 0, sibling);
+  parent.children.splice(parent.children.indexOf(node) + (before ? 0 : 1), 0, sibling);
   sel = sibling.id;
   commit();
   startEdit(sibling.id);
 }
 
+function addParent() {
+  if (!movable()) return;
+  const parent = Core.insertParent(map, sel, 'New idea');
+  sel = parent.id;
+  commit();
+  startEdit(parent.id);
+}
+
 function deleteSelected() {
-  const parent = selected() && Core.parentOf(map.tree, sel);
-  if (!parent) return toast("Can't delete the centre node");
+  if (!movable("Can't delete the centre node")) return;
+  const parent = Core.parentOf(map.tree, sel);
   Core.detach(map.tree, sel);
   sel = parent.id;
   commit();
 }
 
+function deleteOnly() {
+  if (!movable("Can't delete the centre node")) return;
+  sel = Core.dissolve(map.tree, sel).id;
+  commit();
+}
+
+function moveSelected(how) {
+  if (!movable()) return;
+  if (how === 'out' && Core.parentOf(map.tree, sel) === viewRoot()) return toast('Already a main branch');
+  if (!Core.shift(map.tree, sel, how)) return;
+  commit();
+  reveal(sel);
+}
+
 function toggle(id = sel) {
   const node = id === null ? null : Core.find(map.tree, id);
-  if (!node || !node.children.length) return;
+  if (!node || !node.children.length || node === viewRoot()) return;
   if (node.collapsed) delete node.collapsed;
   else node.collapsed = true;
   if (sel !== null && sel !== id && Core.find(node, sel)) sel = id;
   commitView();
 }
 
+function toggleTask(id = sel) {
+  const node = id === null ? null : Core.find(map.tree, id);
+  if (!node) return;
+  if (node.task) delete node.task;
+  else node.task = 'todo';
+  commit();
+}
+
+function toggleDone(id = sel) {
+  const node = id === null ? null : Core.find(map.tree, id);
+  if (!node) return;
+  node.task = node.task === 'done' ? 'todo' : 'done';
+  commit();
+}
+
+function focusOn(id) {
+  finishEdit(true);
+  const node = id === null ? null : Core.find(map.tree, id);
+  const previous = focusId;
+  focusId = node && node !== map.tree ? node.id : null;
+  sel = focusId ?? previous ?? map.tree.id;
+  render();
+  fitView();
+}
+
+function openLink(id = sel) {
+  const node = id === null ? null : Core.find(map.tree, id);
+  const url = node && Core.safeLink(node.link);
+  if (url) window.open(url, '_blank', 'noopener');
+}
+
+// ---- Copy and paste ----
+const normalise = text => text.replace(/\r\n/g, '\n').trim();
+
+// Remembers the branch with all its details. text is the indented list for other apps;
+// kept is false when there was no room to store notes, links and colours.
+function remember(node) {
+  const text = Core.toList(node);
+  try {
+    localStorage.setItem(CLIP_KEY, JSON.stringify({ text, node }, Core.dropLayout));
+    return { text, kept: true };
+  } catch (e) {
+    localStorage.removeItem(CLIP_KEY);
+    return { text, kept: false };
+  }
+}
+
+const NO_ROOM = 'Storage is full, so nothing was cut. Only the text was copied.';
+
+function savedClip() {
+  try { return JSON.parse(localStorage.getItem(CLIP_KEY)); } catch (e) { return null; }
+}
+
 function copyNode() {
   const node = selected();
   if (!node) return false;
-  try {
-    localStorage.setItem(CLIP_KEY, JSON.stringify(node, Core.dropLayout));
-  } catch (e) {
-    toast('This branch is too large to copy');
-    return false;
-  }
-  toast('Copied');
-  return true;
+  const { text, kept } = remember(node);
+  navigator.clipboard?.writeText(text).catch(() => {});
+  toast(kept ? 'Copied' : 'Copied the text only. Storage is full.');
+  return kept;
 }
 
 function cutNode() {
-  if (!selected() || sel === map.tree.id) return toast("Can't cut the centre node");
-  if (copyNode()) { deleteSelected(); toast('Cut'); }
+  if (!movable("Can't cut the centre node")) return;
+  if (!copyNode()) return toast(NO_ROOM);
+  deleteSelected();
+  toast('Cut');
 }
 
-function pasteNode() {
+// text: what the system clipboard holds, or null if it could not be read.
+// Our own copy keeps colours and notes.
+function pasteText(text) {
   const target = selected();
-  const clip = localStorage.getItem(CLIP_KEY);
   if (!target) return toast('Select a node first');
-  if (!clip) return toast('Nothing to paste');
-  const copy = Core.cloneInto(map, JSON.parse(clip));
+  const clip = savedClip();
+  const own = clip?.node && (text === null || normalise(text) === normalise(clip.text));
+  const sources = own ? [clip.node] : Core.parseList(text || '');
+  if (!sources.length) return toast('Nothing to paste');
+  const copies = sources.map(source => Core.cloneInto(map, source));
   delete target.collapsed;
-  target.children.push(copy);
-  sel = copy.id;
+  target.children.push(...copies);
+  sel = copies[0].id;
   commit();
   reveal(sel);
 }
+
+async function pasteNode() {
+  let text = null;
+  try { text = await navigator.clipboard.readText(); } catch (e) { /* use our own copy */ }
+  pasteText(text);
+}
+
+// Ctrl+C, Ctrl+X and Ctrl+V arrive here.
+const forCanvas = e => editing === null && !overlayOpen() && !e.target.closest?.('input, textarea, select');
+
+for (const type of ['copy', 'cut']) {
+  document.addEventListener(type, e => {
+    if (!forCanvas(e) || !selected()) return;
+    if (type === 'cut' && !movable("Can't cut the centre node")) return;
+    e.preventDefault();
+    const { text, kept } = remember(selected());
+    e.clipboardData.setData('text/plain', text);
+    if (!kept) toast(type === 'cut' ? NO_ROOM : 'Copied the text only. Storage is full.');
+    else if (type === 'cut') { deleteSelected(); toast('Cut'); }
+    else toast('Copied');
+  });
+}
+
+document.addEventListener('paste', e => {
+  if (!forCanvas(e)) return;
+  e.preventDefault();
+  pasteText(e.clipboardData.getData('text/plain'));
+});
+
+// ---- Note and link panel ----
+let noteFor = null;
+let noteWas = '';
+const noteFields = () => JSON.stringify([$('note-text').value, $('note-link').value]);
+const notePanel = $('note-panel');
+const overlayOpen = () => [searchBox, notePanel, $('help')].some(el => el.style.display === 'flex');
+
+function openNote(id = sel) {
+  const node = id === null ? null : Core.find(map.tree, id);
+  if (!node) return toast('Select a node first');
+  finishEdit(true);
+  closeMenu();
+  noteFor = node.id;
+  $('note-title').textContent = node.text;
+  $('note-text').value = node.note || '';
+  $('note-link').value = node.link || '';
+  noteWas = noteFields();
+  notePanel.style.display = 'flex';
+  $('note-text').focus();
+}
+
+function closeNote(keep) {
+  if (noteFor === null) return;
+  const node = Core.find(map.tree, noteFor);
+  const note = $('note-text').value.trim();
+  const typed = $('note-link').value.trim();
+  const link = Core.safeLink(typed);
+  if (keep && noteFields() === noteWas) keep = false; // untouched: don't overwrite another tab's note
+  if (keep && typed && !link) return toast('Use a web address or a mailto: link');
+  noteFor = null;
+  notePanel.style.display = 'none';
+  world.focus();
+  if (!keep || !node || (note === (node.note || '') && link === (node.link || ''))) return;
+  if (note) node.note = note; else delete node.note;
+  if (link) node.link = link; else delete node.link;
+  commit();
+}
+
+notePanel.addEventListener('keydown', e => {
+  e.stopPropagation();
+  if (e.key === 'Escape') closeNote(false);
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey || e.target.id === 'note-link')) { e.preventDefault(); closeNote(true); }
+});
+notePanel.addEventListener('pointerdown', e => { if (e.target === notePanel) closeNote(true); });
+
+function showHelp() {
+  finishEdit(true);
+  $('help').style.display = 'flex';
+  $('help').querySelector('button').focus();
+}
+
+function closeHelp() {
+  $('help').style.display = 'none';
+  world.focus();
+}
+$('help').addEventListener('pointerdown', e => { if (e.target === $('help')) closeHelp(); });
 
 function setColor(color) {
   const node = selected();
@@ -377,9 +644,11 @@ world.addEventListener('pointerdown', e => {
   if (button) {
     const id = Number(button.dataset.id);
     select(id);
-    if (button.dataset.action === 'add') addChild();
-    else toggle(id);
-    return;
+    const action = button.dataset.action;
+    if (action === 'add') addChild();
+    else if (action === 'toggle') toggle(id);
+    else if (action === 'check') toggleDone(id);
+    return; // note and link act on click, so that a new tab may open
   }
 
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
@@ -427,7 +696,7 @@ window.addEventListener('pointermove', e => {
       if (drag.touch && !drag.held) {
         cancelDrag();
         pan = { x: e.clientX - vx, y: e.clientY - vy };
-      } else if (drag.id !== map.tree.id) {
+      } else if (drag.id !== viewRoot().id) {
         drag.active = true;
         document.body.classList.add('dragging');
       }
@@ -438,6 +707,12 @@ window.addEventListener('pointermove', e => {
     vy = e.clientY - pan.y;
     applyView();
   }
+});
+
+world.addEventListener('click', e => {
+  const button = e.target.closest('[data-action]');
+  if (button?.dataset.action === 'note') openNote(Number(button.dataset.id));
+  if (button?.dataset.action === 'link') openLink(Number(button.dataset.id));
 });
 
 function endPointer(e) {
@@ -489,7 +764,7 @@ function dropTarget(clientX, clientY, id = drag?.id) {
     if (p.y < node._y - V_GAP / 2 || p.y > node._y + node._h + V_GAP / 2) continue;
     if (Core.find(moving, node.id)) return null; // not into itself
     const part = (p.y - node._y) / node._h;
-    const where = node === map.tree ? 'child' : part < 0.3 ? 'before' : part > 0.7 ? 'after' : 'child';
+    const where = node === viewRoot() ? 'child' : part < 0.3 ? 'before' : part > 0.7 ? 'after' : 'child';
     return { id: node.id, where };
   }
   return null;
@@ -550,7 +825,7 @@ function item(label, action) {
 function openMenu(id, x, y) {
   select(id);
   const node = selected();
-  const isRoot = node === map.tree;
+  const top = node === viewRoot();
   const swatches = document.createElement('div');
   swatches.className = 'swatches';
   for (const color of ['', ...Core.COLORS]) {
@@ -562,16 +837,60 @@ function openMenu(id, x, y) {
     b.onclick = () => { closeMenu(); setColor(color); };
     swatches.appendChild(b);
   }
+  const when = (condition, ...items) => condition ? items : [];
   openPopup([
     swatches,
     item('Add sub-topic', addChild),
+    ...when(!top, item('Add sibling above', () => addSibling(true)), item('Add parent', addParent)),
     item('Rename', () => startEdit(sel)),
-    ...(node.children.length ? [item(node.collapsed ? 'Expand' : 'Collapse', () => toggle())] : []),
+    item('Note and link…', () => openNote()),
+    ...when(node.link, item('Open link', () => openLink())),
+    item(node.task ? 'Remove task' : 'Make task', () => toggleTask()),
+    ...when(node.task, item(node.task === 'done' ? 'Mark not done' : 'Mark done', () => toggleDone())),
+    separator(),
+    ...when(node.children.length && !top, item(node.collapsed ? 'Expand' : 'Collapse', () => toggle())),
+    ...when(node.children.length && !top, item('Focus on this branch', () => focusOn(sel))),
+    ...when(focusId !== null, item('Show whole map', () => focusOn(null))),
     item('Copy', copyNode),
-    ...(isRoot ? [] : [item('Cut', cutNode)]),
+    ...when(!top, item('Cut', cutNode)),
     item('Paste', pasteNode),
-    ...(isRoot ? [] : [item('Delete', deleteSelected)]),
+    ...when(!top, separator(),
+      item('Delete this node only', deleteOnly),
+      item('Delete with sub-topics', deleteSelected)),
   ], x, y);
+}
+
+function separator() {
+  const d = document.createElement('div');
+  d.className = 'line';
+  return d;
+}
+
+function moreMenu(event) {
+  const layout = (value, label) => item((!!map.layout === !!value ? '✓ ' : '\u2003') + label, () => setLayout(value));
+  buttonMenu(event, [
+    heading('Layout of this map'),
+    layout(undefined, 'Right'),
+    layout('both', 'Both sides'),
+    separator(),
+    item('Keyboard shortcuts', showHelp),
+    item('Delete this map…', deleteMap),
+  ]);
+}
+
+function setLayout(value) {
+  if (value) map.layout = value;
+  else delete map.layout;
+  save();
+  render();
+  fitView();
+}
+
+function heading(text) {
+  const d = document.createElement('div');
+  d.className = 'heading';
+  d.textContent = text;
+  return d;
 }
 
 function buttonMenu(event, items) {
@@ -580,24 +899,28 @@ function buttonMenu(event, items) {
 }
 
 function exportMenu(event) {
-  const heading = text => {
-    const d = document.createElement('div');
-    d.className = 'heading';
-    d.textContent = text;
-    return d;
-  };
   const items = [];
-  for (const [what, label] of [['picture', 'Map picture'], ['outline', 'Text outline'], ['both', 'Picture + outline']]) {
-    items.push(heading(label));
-    for (const format of ['png', 'pdf']) {
-      items.push(item(format.toUpperCase(), async () => {
-        try {
-          download(await exportFile(map.tree, what, format), `${fileName()}-${what}.${format}`);
-        } catch (e) {
-          toast('Export failed: ' + e.message);
-        }
-      }));
+  const section = (title, tree) => {
+    if (title) items.push(heading(title));
+    for (const [what, label] of [['picture', 'Map picture'], ['outline', 'Text outline'], ['both', 'Picture + outline']]) {
+      items.push(heading(label));
+      for (const format of ['png', 'pdf']) {
+        items.push(item(format.toUpperCase(), async () => {
+          try {
+            download(await exportFile(tree, what, format, map.layout === 'both'), `${fileName(tree)}-${what}.${format}`);
+          } catch (e) {
+            toast('Export failed: ' + e.message);
+          }
+        }));
+      }
     }
+  };
+  if (focusId !== null) {
+    section('— Focused branch —', viewRoot());
+    items.push(separator());
+    section('— Whole map —', map.tree);
+  } else {
+    section('', map.tree);
   }
   buttonMenu(event, items);
 }
@@ -612,7 +935,7 @@ function backupMenu(event) {
 }
 
 // ================= Files =================
-const fileName = () => map.tree.text.replace(/[\\/:*?"<>|]+/g, '').trim().slice(0, 60) || 'mindmap';
+const fileName = (tree = map.tree) => tree.text.replace(/[\\/:*?"<>|]+/g, '').trim().slice(0, 60) || 'mindmap';
 
 function download(blob, name) {
   const a = document.createElement('a');
@@ -645,6 +968,7 @@ function openMap(id) {
   finishEdit(true);
   map = store.maps.find(m => m.id === id) || store.maps[0];
   store.currentId = map.id;
+  focusId = null;
   sel = map.tree.id;
   historyOf();
   save();
@@ -724,6 +1048,7 @@ function goTo(i) {
   if (map.id !== r.mapId) openMap(r.mapId);
   for (const n of Core.pathTo(map.tree, r.nodeId).slice(0, -1)) delete n.collapsed;
   sel = r.nodeId;
+  focusId = null;
   commitView();
   reveal(sel);
 }
@@ -744,60 +1069,87 @@ searchBox.addEventListener('pointerdown', e => { if (e.target === searchBox) clo
 // ================= Keyboard =================
 function navigate(key) {
   const node = selected();
-  if (!node) return select(map.tree.id);
-  const parent = Core.parentOf(map.tree, sel);
+  const top = viewRoot();
+  if (!node) return select(top.id);
+  const parent = node === top ? null : Core.parentOf(map.tree, sel);
   let next = null;
-  if (key === 'ArrowRight' && node.children.length) {
-    if (node.collapsed) return toggle();
-    next = node.children[0];
-  } else if (key === 'ArrowLeft') {
-    next = parent;
-  } else if (parent && (key === 'ArrowUp' || key === 'ArrowDown')) {
+  if (key === 'ArrowLeft' || key === 'ArrowRight') {
+    const direction = key === 'ArrowRight' ? 1 : -1;
+    if (node === top) {
+      next = node.children.find(c => c._side === direction);
+    } else if (direction !== node._side) {
+      next = parent;
+    } else if (node.children.length) {
+      if (node.collapsed) return toggle();
+      next = node.children[0];
+    }
+  } else if (parent) {
     next = parent.children[parent.children.indexOf(node) + (key === 'ArrowUp' ? -1 : 1)];
   }
   if (next) { select(next.id); reveal(next.id); }
 }
 
+// Alt + arrow: towards the centre moves a level out, away from it moves a level in.
+function moveByArrow(key) {
+  if (key === 'ArrowUp' || key === 'ArrowDown') return moveSelected(key === 'ArrowUp' ? 'up' : 'down');
+  const node = selected();
+  if (node) moveSelected((key === 'ArrowRight' ? 1 : -1) === node._side ? 'in' : 'out');
+}
+
 document.addEventListener('keydown', e => {
   const ctrl = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
-  if (ctrl && key === 'k') { e.preventDefault(); return openSearch(); }
-  if (editing !== null || searchBox.style.display === 'flex' || e.target.tagName === 'INPUT') return;
+  if (e.key === 'Escape' && $('help').style.display === 'flex') return closeHelp();
+  // A click on the panel's blank area moves focus out of it; its keys must still work.
+  if (noteFor !== null) {
+    if (e.key === 'Escape') closeNote(false);
+    if (e.key === 'Enter' && ctrl) { e.preventDefault(); closeNote(true); }
+    return;
+  }
+  if (ctrl && key === 'k' && !overlayOpen()) { e.preventDefault(); return openSearch(); }
+  if (editing !== null || overlayOpen() || e.target.tagName === 'INPUT') return;
   if (e.target.tagName === 'SELECT' || (e.target.tagName === 'BUTTON' && (e.key === 'Enter' || e.key === ' '))) return;
   if (e.key === 'Escape') { closeMenu(); return select(null); }
 
+  const run = action => {
+    e.preventDefault();
+    closeMenu();
+    action();
+  };
+
+  if (e.altKey && !ctrl) {
+    // e.code, because Alt changes the typed character on some keyboards
+    const actions = { KeyN: () => openNote(), KeyT: () => toggleTask(), KeyX: () => toggleDone() };
+    if (e.key.startsWith('Arrow')) run(() => moveByArrow(e.key));
+    else if (actions[e.code]) run(actions[e.code]);
+    return;
+  }
+
   if (ctrl) {
+    // Ctrl+C, X and V are left to the browser: see the copy and paste events.
     const actions = {
       z: e.shiftKey ? doRedo : doUndo,
       y: doRedo,
-      c: copyNode,
-      x: cutNode,
-      v: pasteNode,
       s: () => downloadJson([map], `${fileName()}.json`),
+      '/': () => toggle(),
+      enter: addParent,
     };
-    if (actions[key] && !e.altKey) { e.preventDefault(); actions[key](); }
+    if (actions[key] && !e.altKey) run(actions[key]);
     return;
   }
 
   const actions = {
     Tab: addChild,
-    Enter: addSibling,
-    Delete: deleteSelected,
-    Backspace: deleteSelected,
+    Enter: () => addSibling(e.shiftKey),
+    Delete: e.shiftKey ? deleteOnly : deleteSelected,
+    Backspace: e.shiftKey ? deleteOnly : deleteSelected,
     F2: () => sel !== null && startEdit(sel),
-    ' ': () => toggle(),
+    F6: () => focusOn(e.shiftKey ? null : sel),
+    ' ': () => sel !== null && startEdit(sel, selected().text),
   };
-  if (actions[e.key]) {
-    e.preventDefault();
-    closeMenu();
-    actions[e.key]();
-  } else if (e.key.startsWith('Arrow')) {
-    e.preventDefault();
-    navigate(e.key);
-  } else if (e.key.length === 1 && !e.altKey && sel !== null) {
-    e.preventDefault();
-    startEdit(sel, e.key); // start typing to replace the text
-  }
+  if (actions[e.key]) run(actions[e.key]);
+  else if (e.key.startsWith('Arrow')) run(() => navigate(e.key));
+  else if (e.key.length === 1 && sel !== null) run(() => startEdit(sel, e.key)); // typing replaces the text
 });
 
 // ================= Start =================
@@ -850,6 +1202,8 @@ window.addEventListener('storage', e => {
     }
     historyOf();
     if (!Core.find(map.tree, sel)) sel = map.tree.id;
+    // Keep a half-typed note open unless its node is gone (ids repeat across maps).
+    if (noteFor !== null && (map.id !== openId || !Core.find(map.tree, noteFor))) closeNote(false);
     renderMapList();
     render();
   } catch (err) { /* ignore a half-written value */ }

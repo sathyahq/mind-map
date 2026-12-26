@@ -12,18 +12,17 @@
   <span class="title">MindMap</span>
   <select id="maps" title="Open a map" onchange="openMap(this.value); this.blur()"></select>
   <button class="tb" onclick="newMap()">New map</button>
-  <button class="tb warn" onclick="deleteMap()">Delete map</button>
   <span class="sep"></span>
-  <button class="tb" onclick="addChild()">+ Add</button>
-  <button class="tb warn" onclick="deleteSelected()">Delete</button>
   <button class="tb" onclick="doUndo()">Undo</button>
   <button class="tb" onclick="doRedo()">Redo</button>
   <div class="spacer"></div>
   <button class="tb" onclick="openSearch()" title="Ctrl+K">Search</button>
   <button class="tb" onclick="exportMenu(event)">Export</button>
   <button class="tb" onclick="backupMenu(event)">Backup</button>
+  <button class="tb" onclick="moreMenu(event)" title="More" aria-label="More">⋯</button>
   <input type="file" id="import-file" accept=".json" hidden>
 </div>
+<div id="crumbs" hidden></div>
 
 <div id="world" tabindex="0">
   <svg id="svg">
@@ -43,9 +42,45 @@
     <ul id="search-results"></ul>
   </div>
 </div>
+<div id="note-panel" class="overlay">
+  <div class="panel">
+    <h2 id="note-title"></h2>
+    <textarea id="note-text" rows="8" placeholder="Note"></textarea>
+    <input id="note-link" placeholder="Link, for example example.com" autocomplete="off">
+    <div class="actions">
+      <button class="tb" onclick="closeNote(false)">Cancel</button>
+      <button class="tb" onclick="closeNote(true)">Save</button>
+    </div>
+  </div>
+</div>
+<div id="help" class="overlay">
+  <div class="panel">
+    <h2>Keyboard shortcuts</h2>
+    <table>
+      <tr><th>Tab</th><td>Add a sub-topic</td></tr>
+      <tr><th>Enter / Shift+Enter</th><td>Add a sibling below / above</td></tr>
+      <tr><th>Ctrl+Enter</th><td>Add a parent</td></tr>
+      <tr><th>Space</th><td>Edit, cursor at the end</td></tr>
+      <tr><th>F2 or double-click</th><td>Edit, text selected</td></tr>
+      <tr><th>Delete</th><td>Delete with sub-topics</td></tr>
+      <tr><th>Shift+Delete</th><td>Delete this node only</td></tr>
+      <tr><th>Arrows</th><td>Move the selection</td></tr>
+      <tr><th>Alt+arrows</th><td>Move the node</td></tr>
+      <tr><th>Ctrl+/</th><td>Collapse or expand</td></tr>
+      <tr><th>F6 / Shift+F6</th><td>Focus on a branch / show all</td></tr>
+      <tr><th>Alt+N</th><td>Note and link</td></tr>
+      <tr><th>Alt+T / Alt+X</th><td>Task on or off / tick</td></tr>
+      <tr><th>Ctrl+C / X / V</th><td>Copy, cut, paste (also lists)</td></tr>
+      <tr><th>Ctrl+Z / Ctrl+Y</th><td>Undo / redo</td></tr>
+      <tr><th>Ctrl+K</th><td>Search all maps</td></tr>
+      <tr><th>Right-click or hold</th><td>Colour and more</td></tr>
+      <tr><th>Drag</th><td>Move a node, or the canvas</td></tr>
+    </table>
+    <div class="actions"><button class="tb" onclick="closeHelp()">Close</button></div>
+  </div>
+</div>
 <div id="toast" role="status"></div>
 <div id="save-error" role="alert" hidden>Not saved: browser storage is full. Use Backup to download your maps now.</div>
-<div id="hint">Tab = add sub-topic &middot; Enter = sibling &middot; Space = collapse &middot; Double-click = edit &middot; Right-click = colour and more &middot; Drag = move</div>
 
 <script src="core.js"></script>
 <script src="export.js"></script>

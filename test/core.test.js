@@ -91,3 +91,51 @@ test('PDF offsets point at their objects', () => {
     assert.ok(text.slice(Number(m[1])).startsWith(`${i + 1} 0 obj`));
   });
 });
+
+test('add a parent, delete one node only, and move with the keyboard', () => {
+  const map = sample();
+  const id = t => byText(map, t).id;
+  Core.insertParent(map, id('A'), 'P');
+  assert.equal(shape(map), 'Root .P ..A ...A1 .B');
+  Core.dissolve(map.tree, id('A'));
+  assert.equal(shape(map), 'Root .P ..A1 .B');
+  assert.equal(Core.shift(map.tree, id('B'), 'up'), true);
+  assert.equal(shape(map), 'Root .B .P ..A1');
+  assert.equal(Core.shift(map.tree, id('P'), 'in'), true);
+  assert.equal(shape(map), 'Root .B ..P ...A1');
+  assert.equal(Core.shift(map.tree, id('P'), 'out'), true);
+  assert.equal(shape(map), 'Root .B .P ..A1');
+  assert.equal(Core.shift(map.tree, id('B'), 'out'), false);
+  assert.equal(Core.shift(map.tree, id('B'), 'in'), false);
+  assert.equal(Core.insertParent(map, map.tree.id, 'X'), null);
+  assert.equal(Core.dissolve(map.tree, map.tree.id), null);
+});
+
+test('indented lists read and write, with tasks', () => {
+  const list = Core.parseList('- One\r\n\t- [x] Two\r\n\t\t* Three\r\n\r\n2. Four\n-5 degrees');
+  assert.deepEqual(list.map(n => n.text), ['One', 'Four', '-5 degrees']);
+  assert.equal(list[0].children[0].task, 'done');
+  assert.equal(list[0].children[0].children[0].text, 'Three');
+  const map = Core.mapFromTree(list[0]);
+  assert.equal(Core.toList(map.tree), '- One\n  - [x] Two\n    - Three');
+  assert.deepEqual(Core.progress(map.tree), [1, 1]);
+});
+
+test('only web and mail links are kept', () => {
+  assert.equal(Core.safeLink('example.com/a'), 'https://example.com/a');
+  assert.equal(Core.safeLink('localhost:3000'), 'https://localhost:3000');
+  assert.equal(Core.safeLink('mailto:a@b.co'), 'mailto:a@b.co');
+  for (const bad of ['javascript:alert(1)', 'JavaScript:x', 'data:text/html,x', 'file:///c', 'two words', '']) {
+    assert.equal(Core.safeLink(bad), '', bad);
+  }
+});
+
+test('backup keeps notes, links, tasks and layout; search reads notes', () => {
+  const map = sample();
+  map.layout = 'both';
+  Object.assign(byText(map, 'A'), { note: 'remember the milk', link: 'https://x.test', task: 'todo' });
+  const [back] = Core.readBackup(Core.backup([map]));
+  const a = byText(back, 'A');
+  assert.deepEqual([back.layout, a.note, a.link, a.task], ['both', 'remember the milk', 'https://x.test', 'todo']);
+  assert.equal(Core.search([back], 'milk')[0].text, 'A');
+});

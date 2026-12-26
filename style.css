@@ -108,8 +108,39 @@ body.dragging #world { cursor: move; }
   background: #7a1f1f; color: #fff; padding: 8px 16px; border-radius: 6px; font-size: 13px; max-width: 90vw;
 }
 
-#hint {
-  position: fixed; bottom: 12px; left: 50%; transform: translateX(-50%);
-  font-size: 11px; color: #555; z-index: 50; white-space: nowrap; pointer-events: none;
+@media (max-width: 700px) { #bar .title { display: none; } }
+
+.node .label { pointer-events: none; }
+.node.done .label { fill: #777; text-decoration: line-through; }
+.node .progress { fill: #888; font-size: 11px; }
+.check rect { fill: transparent; stroke: #999; stroke-width: 1.5; }
+.check path { fill: none; stroke: #ddd; stroke-width: 2; }
+.icon circle { fill: transparent; }
+.icon:hover circle { fill: #444; }
+.node .icon text { fill: #999; font-size: 12px; pointer-events: none; }
+
+#crumbs {
+  position: fixed; top: 46px; left: 10px; right: 10px; z-index: 90; font-size: 12px; color: #666;
 }
-@media (max-width: 700px) { #hint { display: none; } #bar .title { display: none; } }
+#crumbs button { background: none; border: 0; color: #aaa; cursor: pointer; font: inherit; padding: 2px 4px; }
+#crumbs button:hover { color: #fff; }
+
+#menu .line { height: 1px; background: #383838; margin: 4px 6px; }
+
+.overlay {
+  display: none; position: fixed; inset: 0; z-index: 260; background: rgba(0, 0, 0, 0.55);
+  justify-content: center; align-items: center; padding: 12px;
+}
+.overlay .panel {
+  width: 100%; max-width: 440px; max-height: 90vh; overflow-y: auto;
+  background: #1f1f1f; border: 1px solid #3a3a3a; border-radius: 10px; padding: 14px;
+}
+.overlay h2 { font-size: 14px; margin-bottom: 10px; overflow-wrap: anywhere; }
+.overlay textarea, .overlay input {
+  width: 100%; background: #111; border: 1px solid #444; color: #eee; border-radius: 6px;
+  padding: 8px 10px; font: 13px inherit; font-family: inherit; outline: none; margin-bottom: 8px; resize: vertical;
+}
+.overlay .actions { display: flex; justify-content: flex-end; gap: 6px; margin-top: 6px; }
+.overlay table { width: 100%; font-size: 12px; border-collapse: collapse; }
+.overlay th { text-align: left; font-weight: 600; white-space: nowrap; padding: 3px 12px 3px 0; color: #eee; }
+.overlay td { color: #aaa; padding: 3px 0; }

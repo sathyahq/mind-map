@@ -64,11 +64,97 @@
     return true;
   }
 
+  // Puts a new node between this node and its parent. Returns it, or null for the root.
+  function insertParent(map, id, text) {
+    const parent = parentOf(map.tree, id);
+    if (!parent) return null;
+    const i = parent.children.findIndex(c => c.id === id);
+    const node = newNode(map, text);
+    node.children = [parent.children[i]];
+    parent.children[i] = node;
+    return node;
+  }
+
+  // Removes one node; its sub-topics take its place. Returns the parent, or null for the root.
+  function dissolve(tree, id) {
+    const parent = parentOf(tree, id);
+    if (!parent) return null;
+    const i = parent.children.findIndex(c => c.id === id);
+    parent.children.splice(i, 1, ...parent.children[i].children);
+    return parent;
+  }
+
+  // Keyboard move: 'up', 'down' (reorder), 'out' (one level up), 'in' (under the sibling above).
+  function shift(tree, id, how) {
+    const parent = parentOf(tree, id);
+    if (!parent) return false;
+    const list = parent.children;
+    const i = list.findIndex(c => c.id === id);
+    if (how === 'out') return parent !== tree && move(tree, id, parent.id, 'after');
+    if (how === 'in') return i > 0 && move(tree, id, list[i - 1].id, 'child');
+    const j = i + (how === 'up' ? -1 : 1);
+    if (j < 0 || j >= list.length) return false;
+    [list[i], list[j]] = [list[j], list[i]];
+    return true;
+  }
+
+  // [done, total] of the tasks below a node.
+  function progress(node) {
+    let done = 0, total = 0;
+    walk(node, n => {
+      if (n === node || !n.task) return;
+      total++;
+      if (n.task === 'done') done++;
+    });
+    return [done, total];
+  }
+
+  // Only web and mail links are allowed. Returns '' for anything else.
+  function safeLink(text) {
+    const value = String(text || '').trim();
+    if (!value || /\s/.test(value)) return '';
+    if (/^(https?:\/\/|mailto:)/i.test(value)) return value;
+    if (/^[a-z][a-z0-9+.-]*:(?!\d)/i.test(value)) return ''; // javascript:, data:, file:
+    return 'https://' + value;
+  }
+
+  // ---- Indented lists ----
+  function toList(node) {
+    const lines = [];
+    walk(node, (n, parent, depth) => {
+      const box = n.task ? (n.task === 'done' ? '[x] ' : '[ ] ') : '';
+      lines.push('  '.repeat(depth) + '- ' + box + n.text);
+    });
+    return lines.join('\n');
+  }
+
+  // Indented or bulleted text -> array of { text, task, children }.
+  function parseList(text) {
+    const top = [];
+    const stack = []; // { indent, node }
+    for (const line of String(text).split(/\r?\n/).slice(0, 2000)) {
+      const indent = line.match(/^\s*/)[0].replace(/\t/g, '    ').length;
+      let value = line.trim().replace(/^([-*+•◦▪]|\d{1,3}[.)])(\s+|$)/, '');
+      const box = value.match(/^\[([ xX]?)\]\s*/);
+      if (box) value = value.slice(box[0].length);
+      if (!value) continue;
+      const node = { text: value, children: [] };
+      if (box) node.task = box[1].toLowerCase() === 'x' ? 'done' : 'todo';
+      while (stack.length && stack[stack.length - 1].indent >= indent) stack.pop();
+      (stack.length ? stack[stack.length - 1].node.children : top).push(node);
+      stack.push({ indent, node });
+    }
+    return top;
+  }
+
   // Deep copy of a subtree with fresh ids from this map. Also drops unknown fields.
   function cloneInto(map, node) {
     const copy = newNode(map, String(node.text));
     if (node.collapsed) copy.collapsed = true;
     if (COLORS.includes(node.color)) copy.color = node.color;
+    if (typeof node.note === 'string' && node.note) copy.note = node.note;
+    if (safeLink(node.link)) copy.link = safeLink(node.link);
+    if (node.task === 'todo' || node.task === 'done') copy.task = node.task;
     copy.children = (Array.isArray(node.children) ? node.children : [])
       .map(c => cloneInto(map, c));
     return copy;
@@ -111,9 +197,13 @@
   // Accepts a backup file, or the old "Save" file ({ tree, nextId }). Returns new maps.
   function readBackup(json) {
     const data = JSON.parse(json);
-    const trees = Array.isArray(data?.maps) ? data.maps.map(m => m.tree) : [data?.tree];
-    if (!trees.length) throw new Error('The file has no maps');
-    return trees.map(mapFromTree);
+    const sources = Array.isArray(data?.maps) ? data.maps : [data];
+    if (!sources.length) throw new Error('The file has no maps');
+    return sources.map(source => {
+      const map = mapFromTree(source?.tree);
+      if (source.layout === 'both') map.layout = 'both';
+      return map;
+    });
   }
 
   // ---- Search and outline ----
@@ -123,7 +213,7 @@
     if (!q) return results;
     for (const map of maps) {
       walk(map.tree, node => {
-        if (results.length < limit && node.text.toLowerCase().includes(q)) {
+        if (results.length < limit && (node.text + '\n' + (node.note || '')).toLowerCase().includes(q)) {
           const path = pathTo(map.tree, node.id).slice(0, -1).map(n => n.text);
           results.push({ mapId: map.id, nodeId: node.id, text: node.text, path });
         }
@@ -187,7 +277,7 @@
   }
 
   Object.assign(exports, {
-    COLORS, walk, pathTo, find, parentOf, newNode, detach, move, cloneInto,
+    COLORS, insertParent, dissolve, shift, progress, safeLink, toList, parseList, walk, pathTo, find, parentOf, newNode, detach, move, cloneInto,
     mapFromTree, blankMap, loadStore, backup, dropLayout, readBackup, search, outline, makePdf,
   });
 })(typeof module === 'object' ? module.exports : (window.Core = {}));
