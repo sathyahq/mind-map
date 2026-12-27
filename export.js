@@ -72,6 +72,7 @@ function pictureCanvas(tree, both) {
     if (p.progress) ctx.fillText(node._progress, p.progress + (node._pw - 8) / 2, midY);
     if (p.note) ctx.fillText('≡', p.note, midY);
     if (p.link) ctx.fillText('↗', p.link, midY);
+    if (p.map) ctx.fillText('⧉', p.map, midY);
   }
   return canvas;
 }

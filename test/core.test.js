@@ -139,3 +139,42 @@ test('backup keeps notes, links, tasks and layout; search reads notes', () => {
   assert.deepEqual([back.layout, a.note, a.link, a.task], ['both', 'remember the milk', 'https://x.test', 'todo']);
   assert.equal(Core.search([back], 'milk')[0].text, 'A');
 });
+
+test('auto-backup stops before writing over maps the browser does not know', () => {
+  const [a, b] = [Core.blankMap('A'), Core.blankMap('B')];
+  const file = Core.backup([a, b]);
+  assert.deepEqual(Core.unknownMaps(file, [a, b], []), []);
+  assert.deepEqual(Core.unknownMaps(file, [a], [a.id, b.id]), []); // B was deleted here
+  const [missing] = Core.unknownMaps(file, [a], []); // browser data was cleared
+  assert.deepEqual([missing.id, missing.tree.text], [b.id, 'B']);
+  assert.equal(Core.unknownMaps('not json', [a], []), null);
+});
+
+test('only old dated copies are removed', () => {
+  const names = ['mindmap-2026-01-02.json', 'mindmap-latest.json', 'mindmap-2026-01-03.json',
+    'mindmap-2026-01-01.json', 'mindmap-before-replace-2026-01-01T00-00-00.json', 'notes.txt'];
+  assert.deepEqual(Core.oldBackups(names, 2), ['mindmap-2026-01-01.json']);
+});
+
+test('a node becomes its own map and can come back', () => {
+  const map = sample();
+  const a = byText(map, 'A');
+  a.note = 'why';
+  const created = Core.extractMap(map, a.id);
+  assert.deepEqual([shape(map), shape(created), created.tree.note], ['Root .A .B', 'A .A1', 'why']);
+  assert.deepEqual([a.mapLink, a.note], [created.id, undefined]);
+  assert.equal(Core.extractMap(map, map.tree.id), null);
+  Core.mergeMap(map, a.id, created);
+  assert.deepEqual([shape(map), a.note, a.mapLink], ['Root .A ..A1 .B', 'why', undefined]);
+});
+
+test('links between maps survive import, and the path does not loop', () => {
+  const map = sample();
+  const child = Core.extractMap(map, byText(map, 'A').id);
+  const [p, c] = Core.readBackup(Core.backup([map, child]));
+  assert.notEqual(c.id, child.id);
+  assert.equal(byText(p, 'A').mapLink, c.id);
+  assert.equal(Core.readBackup(Core.backup([map, child]), true)[0].id, map.id);
+  byText(c, 'A1').mapLink = p.id; // a circle
+  assert.deepEqual(Core.mapPath([p, c], c.id).map(s => s.map.id), [p.id]);
+});

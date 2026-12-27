@@ -43,6 +43,7 @@ function save() {
   } catch (e) {
     $('save-error').hidden = false;
   }
+  Backup.changed();
 }
 
 // Call after a change that Undo must be able to reverse.
@@ -65,8 +66,10 @@ function commitView() {
 
 function restore(state) {
   const data = JSON.parse(state);
+  const before = Core.mapLinks(map.tree);
   map.tree = data.tree;
   map.nextId = data.nextId;
+  syncMadeMaps(before);
   const path = sel !== null && Core.pathTo(map.tree, sel);
   // A selection inside a closed branch moves up to the node that hides it.
   // The node on screen as the centre always shows its children, so only look below it.
@@ -93,6 +96,75 @@ function doRedo() {
   toast('Redo');
 }
 
+// ---- Linked maps ----
+// Maps that an action here created or removed, so that Undo and Redo can follow.
+const made = new Map(); // map id -> { parent, saved }
+const mapText = m => JSON.stringify(m, Core.dropLayout);
+const rememberMap = m => made.set(m.id, { parent: map.id, saved: mapText(m) });
+const linkedMap = node => (node?.mapLink && node.mapLink !== map.id
+  ? store.maps.find(m => m.id === node.mapLink) : undefined);
+
+function syncMadeMaps(before) {
+  const after = Core.mapLinks(map.tree);
+  for (const [id, entry] of made) {
+    if (entry.parent !== map.id || before.has(id) === after.has(id)) continue;
+    const existing = store.maps.find(m => m.id === id);
+    if (after.has(id)) {
+      if (!existing) store.maps.push(JSON.parse(entry.saved));
+    } else if (existing && mapText(existing) === entry.saved
+        && !store.maps.some(m => Core.mapLinks(m.tree).has(id))) {
+      store.maps = store.maps.filter(m => m !== existing);
+      history.delete(id);
+    }
+  }
+}
+
+function makeMap() {
+  const node = movable('This node is already the centre');
+  if (!node) return;
+  const created = Core.extractMap(map, node.id);
+  if (!created) return;
+  store.maps.push(created);
+  rememberMap(created);
+  commit();
+  renderMapList();
+  toast('New map made. Click ⧉ to open it.');
+}
+
+function openLinked(id = sel) {
+  const target = linkedMap(Core.find(map.tree, id));
+  if (target) openMap(target.id);
+}
+
+function bringBack() {
+  const node = selected();
+  const target = linkedMap(node);
+  if (!target) return;
+  if (!confirm(`Move everything from "${target.tree.text}" back here? That map is then removed.`)) return;
+  rememberMap(target);
+  Core.mergeMap(map, node.id, target);
+  store.maps = store.maps.filter(m => m !== target);
+  history.delete(target.id);
+  commit();
+  renderMapList();
+}
+
+function chooseMapLink(x, y) {
+  const node = selected();
+  openPopup([
+    heading('Link this node to'),
+    ...store.maps.filter(m => m !== map).map(m => item(m.tree.text, () => {
+      node.mapLink = m.id;
+      commit();
+    })),
+  ], x, y);
+}
+
+function removeMapLink() {
+  delete selected().mapLink;
+  commit();
+}
+
 // ================= Layout =================
 const measureCtx = document.createElement('canvas').getContext('2d');
 
@@ -106,8 +178,10 @@ function measure(node, isRoot) {
   node._progress = total ? `${done}/${total}` : '';
   measureCtx.font = '11px ' + FONT;
   node._pw = node._progress ? measureCtx.measureText(node._progress).width + 8 : 0;
+  node._map = !!linkedMap(node);
   node._w = node._tw + node._pw + NODE_PAD_X * 2 + (isRoot ? ROOT_EXTRA * 2 : 0)
-    + (node.task ? CHECK_W : 0) + (node.note ? ICON_W : 0) + (node.link ? ICON_W : 0);
+    + (node.task ? CHECK_W : 0) + (node.note ? ICON_W : 0) + (node.link ? ICON_W : 0)
+    + (node._map ? ICON_W : 0);
   node._h = NODE_H + (isRoot ? ROOT_EXTRA : 0);
   const kids = node.collapsed && !isRoot ? [] : node.children;
   kids.forEach(c => measure(c, false));
@@ -176,7 +250,8 @@ function parts(node, isTop) {
   x += node._tw;
   if (node._progress) { p.progress = x + 8; x += node._pw; }
   if (node.note) { p.note = x + 12; x += ICON_W; }
-  if (node.link) p.link = x + 12;
+  if (node.link) { p.link = x + 12; x += ICON_W; }
+  if (node._map) p.map = x + 12;
   return p;
 }
 
@@ -238,12 +313,13 @@ function render() {
       if (node.task === 'done') svg('path', { d: `M${p.check - 3},${midY} l2.5,2.5 l4,-5` }, check);
     }
     if (p.progress) svg('text', { class: 'progress', x: p.progress + (node._pw - 8) / 2, y: midY }, g).textContent = node._progress;
-    for (const [kind, sign] of [['note', '≡'], ['link', '↗']]) {
+    for (const [kind, sign] of [['note', '≡'], ['link', '↗'], ['map', '⧉']]) {
       if (!p[kind]) continue;
       const icon = svg('g', { class: 'icon', 'data-action': kind, 'data-id': node.id }, g);
       svg('circle', { cx: p[kind], cy: midY, r: 8 }, icon);
       svg('text', { x: p[kind], y: midY }, icon).textContent = sign;
-      svg('title', {}, icon).textContent = kind === 'note' ? node.note.slice(0, 500) : node.link;
+      svg('title', {}, icon).textContent = kind === 'note' ? node.note.slice(0, 500)
+        : kind === 'link' ? node.link : 'Open the linked map';
     }
 
     const hasKids = node.children.length > 0 && parent !== null;
@@ -255,17 +331,35 @@ function render() {
   }
 }
 
+// The path shows the maps above a linked map, then the focused branch.
 function renderCrumbs() {
   const bar = $('crumbs');
-  bar.hidden = focusId === null;
-  if (focusId === null) return bar.replaceChildren();
-  const path = Core.pathTo(map.tree, focusId);
-  bar.replaceChildren(...path.flatMap((node, i) => {
+  const crumb = (text, action) => {
     const b = document.createElement('button');
-    b.textContent = node.text;
-    b.onclick = () => focusOn(i === 0 ? null : node.id);
-    return i ? [' › ', b] : [b];
+    b.textContent = text;
+    b.onclick = action;
+    return b;
+  };
+  const items = Core.mapPath(store.maps, map.id).map(step => crumb(step.map.tree.text, () => {
+    openMap(step.map.id);
+    showNode(step.nodeId);
   }));
+  if (focusId !== null) {
+    items.push(...Core.pathTo(map.tree, focusId).map((node, i) => crumb(node.text, () => focusOn(i === 0 ? null : node.id))));
+  } else if (items.length) {
+    items.push(crumb(map.tree.text, () => {}));
+  }
+  bar.hidden = !items.length;
+  bar.replaceChildren(...items.flatMap((b, i) => i ? [' › ', b] : [b]));
+}
+
+// Opens the branches above a node, selects it and brings it on screen.
+function showNode(id) {
+  for (const n of Core.pathTo(map.tree, id).slice(0, -1)) delete n.collapsed;
+  sel = id;
+  save();
+  render();
+  reveal(id);
 }
 
 function countBelow(node) {
@@ -713,6 +807,7 @@ world.addEventListener('click', e => {
   const button = e.target.closest('[data-action]');
   if (button?.dataset.action === 'note') openNote(Number(button.dataset.id));
   if (button?.dataset.action === 'link') openLink(Number(button.dataset.id));
+  if (button?.dataset.action === 'map') openLinked(Number(button.dataset.id));
 });
 
 function endPointer(e) {
@@ -848,6 +943,13 @@ function openMenu(id, x, y) {
     item(node.task ? 'Remove task' : 'Make task', () => toggleTask()),
     ...when(node.task, item(node.task === 'done' ? 'Mark not done' : 'Mark done', () => toggleDone())),
     separator(),
+    ...when(linkedMap(node),
+      item('Open linked map', () => openLinked()),
+      item('Bring back into this map', bringBack),
+      item('Remove map link', removeMapLink)),
+    ...when(!linkedMap(node) && !top, item('Make this a new map', makeMap)),
+    ...when(!linkedMap(node) && store.maps.length > 1, item('Link to map…', () => chooseMapLink(x, y))),
+    separator(),
     ...when(node.children.length && !top, item(node.collapsed ? 'Expand' : 'Collapse', () => toggle())),
     ...when(node.children.length && !top, item('Focus on this branch', () => focusOn(sel))),
     ...when(focusId !== null, item('Show whole map', () => focusOn(null))),
@@ -931,7 +1033,41 @@ function backupMenu(event) {
     item('Download this map', () => downloadJson([map], `${fileName()}.json`)),
     item('Download all maps', () => downloadJson(store.maps, `mindmaps-${day}.json`)),
     item('Import a file…', () => $('import-file').click()),
+    separator(),
+    ...autoBackupItems(),
   ]);
+}
+
+function autoBackupItems() {
+  if (!Backup.supported()) return [heading('Auto-backup needs Chrome or Edge on a computer')];
+  const { state, folder, time, waiting, message } = Backup.info;
+  if (state === 'off') return [item('Auto-backup to a folder…', Backup.connect)];
+  const items = [];
+  if (state === 'ok') {
+    const at = time.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    items.push(heading(`Auto-backup to “${folder}” · saved ${at}`), item('Back up now', () => Backup.run()));
+  } else if (state === 'paused') {
+    items.push(heading(`Auto-backup needs access to “${folder}”`), item('Allow access', Backup.allow));
+  } else if (state === 'held') {
+    items.push(heading(waiting.length
+      ? `“${folder}” has ${waiting.length} map(s) that are not here`
+      : `The backup file in “${folder}” cannot be read`));
+    if (waiting.length) items.push(item('Load them into this browser', Backup.load));
+    items.push(item('Replace the folder copy', () => Backup.run(true)));
+  } else {
+    items.push(heading(`Auto-backup failed: ${message}`), item('Try again', () => Backup.run()));
+  }
+  items.push(item('Choose another folder…', Backup.connect), item('Stop auto-backup', Backup.stop));
+  return items;
+}
+
+function showBackupState() {
+  const { state, folder } = Backup.info;
+  const button = $('btn-backup');
+  const bad = ['paused', 'held', 'error'].includes(state);
+  button.textContent = state === 'ok' ? 'Backup ✓' : bad ? 'Backup !' : 'Backup';
+  button.classList.toggle('warn', bad);
+  button.title = state === 'ok' ? `Auto-backup to “${folder}” is on` : bad ? 'Auto-backup stopped' : '';
 }
 
 // ================= Files =================
@@ -1177,10 +1313,17 @@ function start() {
     // Keep the unreadable data instead of overwriting it.
     if (raw) localStorage.setItem(STORE_KEY + '-unreadable', raw);
     store = Core.loadStore(null, null);
+    Backup.forget(); // the folder copy may be the only good one: do not write over it
     toast('Saved maps could not be read. They are kept aside.');
   }
   openMap(store.currentId);
   world.focus();
+  Backup.init({
+    maps: () => store.maps,
+    add: maps => { store.maps.push(...maps); openMap(maps[0].id); },
+    onState: showBackupState,
+    notify: toast,
+  });
 }
 
 // Another tab saved: take its data, so this tab does not overwrite it.
